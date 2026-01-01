@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+recorded_tracks/
+.DS_Store
+.env
+venv/
+.vscode/
+.venv/
+
+
