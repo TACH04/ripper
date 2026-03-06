@@ -1,6 +1,11 @@
 # Apple Music Archiver
 
-A cross-platform Python script that archives songs from Apple Music (or other players) to your local machine.
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+
+> [!NOTE]
+> Built for educational purposes and personal archiving. Please use responsibly and respect the terms of service of your media platforms.
+
+A cross-platform Python script that archives songs to your machine.
 
 **Supported Platforms:** macOS, Windows
 

@@ -2,5 +2,8 @@ sounddevice>=0.4.6
 wavio>=0.0.8
 numpy>=1.26.0
 winsdk>=1.0.0; sys_platform == 'win32'
+mutagen>=1.47.0
+soundfile>=0.12.0
+Pillow>=10.0.0
 
 

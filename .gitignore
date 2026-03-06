@@ -6,5 +6,11 @@ recorded_tracks/
 venv/
 .vscode/
 .venv/
-
-
+.idea/
+.project
+.settings/
+*.swp
+*.log
+build/
+dist/
+*.egg-info/

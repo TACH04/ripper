@@ -4,7 +4,7 @@ import time
 import platform
 import subprocess
 import sounddevice as sd
-import wavio
+import soundfile as sf
 import numpy as np
 import re
 import argparse
@@ -26,6 +26,7 @@ class MusicController:
     def pause(self): raise NotImplementedError
     def next(self): raise NotImplementedError
     def set_volume_max(self): raise NotImplementedError
+    def get_album_art(self): raise NotImplementedError  # Returns image data bytes or None
 
 class MacOSController(MusicController):
     """Controller for macOS using AppleScript and 'Music' app."""
@@ -76,6 +77,88 @@ class MacOSController(MusicController):
 
     def set_volume_max(self):
         self._run_applescript('set volume output volume 100')
+
+    def get_album_art(self):
+        """Extracts album artwork from the current track. Returns image data bytes or None."""
+        import tempfile
+        
+        # Use AppleScript to get artwork data
+        # First check if artwork exists
+        has_artwork = self._run_applescript('tell application "Music" to get count of artworks of current track')
+        try:
+            artwork_count = int(has_artwork)
+            if artwork_count == 0:
+                print("  Artwork: No artwork found for this track.")
+                return None
+        except (ValueError, TypeError):
+            print(f"  Artwork: Could not check artwork count (got: {has_artwork})")
+            return None
+        
+        print(f"  Artwork: Found {artwork_count} artwork(s), extracting...")
+        
+        # Use file-based method to save artwork via AppleScript
+        temp_file = tempfile.NamedTemporaryFile(delete=False, suffix='.jpg')
+        temp_path = temp_file.name
+        temp_file.close()
+        
+        script_file = f'''
+        set posixPath to "{temp_path}"
+        set hfsPath to POSIX file posixPath
+        tell application "Music"
+            set trackArtwork to data of artwork 1 of current track
+        end tell
+        try
+            set fileRef to open for access hfsPath with write permission
+            write trackArtwork to fileRef
+            close access fileRef
+            return "success"
+        on error errMsg
+            try
+                close access file hfsPath
+            end try
+            return "error: " & errMsg
+        end try
+        '''
+        
+        try:
+            result = subprocess.run(
+                ['osascript', '-e', script_file],
+                capture_output=True,
+                text=True,
+                check=True
+            )
+            if "error:" in result.stdout:
+                print(f"  Artwork: File method error: {result.stdout}")
+                if os.path.exists(temp_path):
+                    os.unlink(temp_path)
+                return None
+            
+            # Read the temporary file
+            with open(temp_path, 'rb') as f:
+                image_data = f.read()
+            os.unlink(temp_path)  # Clean up temp file
+            if len(image_data) > 0:
+                print(f"  Artwork: Extracted {len(image_data)} bytes via file method")
+                return image_data
+            print("  Artwork: File read returned empty data")
+            return None
+        except subprocess.CalledProcessError as e:
+            print(f"  Artwork: AppleScript execution failed: {e.stderr if e.stderr else 'Unknown error'}")
+            # Clean up temp file on error
+            try:
+                if os.path.exists(temp_path):
+                    os.unlink(temp_path)
+            except:
+                pass
+            return None
+        except (IOError, OSError) as e:
+            print(f"  Artwork: File I/O error: {e}")
+            try:
+                if os.path.exists(temp_path):
+                    os.unlink(temp_path)
+            except:
+                pass
+            return None
 
 class WindowsController(MusicController):
     """
@@ -161,6 +244,55 @@ class WindowsController(MusicController):
         # Windows volume control is complex via SDK; usually users set it manually.
         # Could use pycaw but that adds dependency. Skipping for now.
         pass
+
+    def get_album_art(self):
+        """Extracts album artwork from the current track. Returns image data bytes or None."""
+        try:
+            props = self._get_properties()
+            if not props:
+                print("  Artwork: No media properties available")
+                return None
+            if not props.thumbnail:
+                print("  Artwork: No thumbnail available for this track")
+                return None
+            
+            print("  Artwork: Thumbnail found, extracting...")
+            
+            # Get the thumbnail stream reference
+            thumbnail_ref = props.thumbnail
+            if not thumbnail_ref:
+                print("  Artwork: Thumbnail reference is null")
+                return None
+            
+            # Open the thumbnail stream
+            thumbnail_stream = self._run_async(thumbnail_ref.open_read_async())
+            
+            # Read the stream data
+            import io
+            buffer_size = 8192
+            image_data = b''
+            
+            while True:
+                buffer = self._run_async(thumbnail_stream.read_async(buffer_size))
+                if not buffer or buffer.length == 0:
+                    break
+                
+                # Convert Windows buffer to bytes
+                buffer_bytes = bytearray(buffer.length)
+                buffer_reader = self.wmc.Windows.Storage.Streams.DataReader.from_buffer(buffer)
+                buffer_reader.read_bytes(buffer_bytes)
+                image_data += bytes(buffer_bytes)
+            
+            thumbnail_stream.close()
+            
+            if len(image_data) > 0:
+                print(f"  Artwork: Extracted {len(image_data)} bytes from thumbnail")
+                return image_data
+            print("  Artwork: Thumbnail stream returned empty data")
+            return None
+        except Exception as e:
+            print(f"  Artwork: Error extracting thumbnail: {e}")
+            return None
 
 def sanitize_filename(name):
     """Removes illegal characters from filenames."""
@@ -319,6 +451,73 @@ def record_track_stream(duration, samplerate, channels, device, use_silence_moni
 
     return recording_data
 
+def embed_artwork_and_metadata(flac_path, artwork_data, title, artist):
+    """Embeds album artwork and metadata into a FLAC file."""
+    try:
+        from mutagen.flac import FLAC, Picture
+        
+        # Open the FLAC file
+        audio = FLAC(flac_path)
+        
+        # Add basic metadata
+        if title:
+            audio['TITLE'] = [title]
+        if artist:
+            audio['ARTIST'] = [artist]
+        
+        # Embed artwork if available
+        if artwork_data and len(artwork_data) > 0:
+            print(f"  Embedding artwork ({len(artwork_data)} bytes)...")
+            picture = Picture()
+            picture.data = artwork_data
+            picture.type = 3  # 3 = Cover (front)
+            
+            # Try to determine MIME type from image data
+            # Check for common image formats
+            if artwork_data[:4] == b'\xff\xd8\xff\xe0' or artwork_data[:2] == b'\xff\xd8':
+                picture.mime = 'image/jpeg'
+                print("  Artwork format: JPEG")
+            elif artwork_data[:8] == b'\x89PNG\r\n\x1a\n':
+                picture.mime = 'image/png'
+                print("  Artwork format: PNG")
+            elif artwork_data[:6] == b'GIF87a' or artwork_data[:6] == b'GIF89a':
+                picture.mime = 'image/gif'
+                print("  Artwork format: GIF")
+            else:
+                # Default to JPEG if unknown
+                picture.mime = 'image/jpeg'
+                print("  Artwork format: Unknown, defaulting to JPEG")
+            
+            # Add picture to FLAC file
+            audio.add_picture(picture)
+            print("  Artwork picture object added to FLAC")
+        else:
+            print("  No artwork data to embed")
+        
+        # Save changes
+        audio.save()
+        print("  Metadata and artwork saved to FLAC file")
+        
+        # Verify embedding by reading it back
+        try:
+            audio_verify = FLAC(flac_path)
+            pictures = audio_verify.pictures
+            if pictures:
+                print(f"  Verification: {len(pictures)} picture(s) found in file")
+                return True
+            else:
+                print("  Verification: Warning - No pictures found after embedding")
+                return False
+        except Exception as verify_e:
+            print(f"  Verification: Could not verify embedding ({verify_e})")
+            return True  # Assume success if we can't verify
+        
+    except Exception as e:
+        print(f"  Error embedding artwork/metadata: {e}")
+        import traceback
+        print(f"  Traceback: {traceback.format_exc()}")
+        return False
+
 def main():
     print("\n" * 30)  # Clear screen by pushing content down
     print("""\033[1m
@@ -430,7 +629,7 @@ def main():
             
             clean_artist = sanitize_filename(artist_name)
             clean_track = sanitize_filename(track_name)
-            filename = f"{clean_artist} - {clean_track}.wav"
+            filename = f"{clean_artist} - {clean_track}.flac"
             
             # Check if file already exists
             if os.path.exists(os.path.join(OUTPUT_DIR, filename)):
@@ -467,7 +666,24 @@ def main():
                     print("!" * 60 + "\n")
                     audio_array = audio_array / max_amp
                 
-                wavio.write(full_path, audio_array, SAMPLE_RATE, sampwidth=3)
+                # Ensure audio_array is float32 and in valid range [-1.0, 1.0]
+                if audio_array.dtype != np.float32:
+                    audio_array = audio_array.astype(np.float32)
+                
+                # Write FLAC file
+                sf.write(full_path, audio_array, SAMPLE_RATE, format='FLAC')
+                print(f"FLAC file saved: {os.path.basename(full_path)}")
+                
+                # Extract and embed artwork
+                print("\nExtracting artwork and metadata...")
+                artwork_data = controller.get_album_art()
+                success = embed_artwork_and_metadata(full_path, artwork_data, track_name, artist_name)
+                if success and artwork_data:
+                    print("✓ Artwork and metadata embedded successfully\n")
+                elif artwork_data:
+                    print("⚠ Artwork extracted but embedding may have failed\n")
+                else:
+                    print("⚠ No artwork available for this track\n")
             else:
                 print("Error: No audio recorded. Check your audio device and ensuring it is playing.")
 
